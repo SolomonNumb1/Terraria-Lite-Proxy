@@ -1,0 +1,11 @@
+{
+  "op_password": "admin",
+  "listen_port": 7777,
+  "server_port": 7778,
+  "plugins": {
+    "give": true,
+    "heal": false,
+    "god": false,
+    "zenith": false
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "terraria-lite-proxy",
+  "version": "1.0.0",
+  "description": "Ultra-lightweight proxy framework & admin commands for vanilla Terraria servers",
+  "main": "proxy.js",
+  "scripts": {
+    "start": "node proxy.js"
+  },
+  "keywords": [
+    "terraria",
+    "proxy",
+    "tshock",
+    "vanilla-terraria",
+    "terraria-server"
+  ],
+  "author": "",
+  "license": "MIT"
+}
