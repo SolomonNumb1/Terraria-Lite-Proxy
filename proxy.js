@@ -5,7 +5,16 @@ const path = require('path');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const ADMINS_FILE = path.join(__dirname, 'admins.json');
 const PLUGINS_DIR = path.join(__dirname, 'plugins');
+const MAX_BUFFER = 1024 * 1024; // 1MB Max Buffer Limit
 
+// Structured Logger
+const logger = {
+    info: (msg, data = '') => console.log(`[${new Date().toISOString()}] [INFO] ${msg}`, data),
+    warn: (msg, data = '') => console.warn(`[${new Date().toISOString()}] [WARN] ${msg}`, data),
+    error: (msg, data = '') => console.error(`[${new Date().toISOString()}] [ERROR] ${msg}`, data)
+};
+
+// Config Loading
 let config = {
     op_password: 'admin',
     listen_port: 7777,
@@ -21,24 +30,40 @@ let config = {
 if (fs.existsSync(CONFIG_FILE)) {
     try {
         config = Object.assign(config, JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')));
-    } catch (e) {}
+    } catch (e) {
+        logger.error('Failed to parse config.json:', e.message);
+    }
 } else {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+    try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+    } catch (e) {}
 }
 
+// Admins Management (Debounced Saving)
 let admins = new Set();
 if (fs.existsSync(ADMINS_FILE)) {
     try {
         admins = new Set(JSON.parse(fs.readFileSync(ADMINS_FILE, 'utf8')));
-    } catch (e) {}
+    } catch (e) {
+        logger.error('Failed to parse admins.json:', e.message);
+    }
 }
 
+let savePending = false;
 function saveAdmins() {
-    try {
-        fs.writeFileSync(ADMINS_FILE, JSON.stringify(Array.from(admins), null, 2));
-    } catch (e) {}
+    if (savePending) return;
+    savePending = true;
+    setTimeout(() => {
+        try {
+            fs.writeFileSync(ADMINS_FILE, JSON.stringify(Array.from(admins), null, 2));
+        } catch (e) {
+            logger.error('Failed to save admins.json:', e.message);
+        }
+        savePending = false;
+    }, 100);
 }
 
+// Plugin Registry
 const commands = new Map();
 const packetListeners = new Map();
 const joinHooks = [];
@@ -63,7 +88,7 @@ function loadPlugins() {
             const isEnabled = config.plugins && config.plugins[pluginName] !== false;
 
             if (!isEnabled) {
-                console.log(`[Plugin Loader] Disabled plugin: ${pluginName}`);
+                logger.info(`Disabled plugin: ${pluginName}`);
                 continue;
             }
 
@@ -91,9 +116,9 @@ function loadPlugins() {
                 if (typeof plugin.onChat === 'function') chatHooks.push(plugin.onChat);
                 if (typeof plugin.onTileEdit === 'function') tileHooks.push(plugin.onTileEdit);
 
-                console.log(`[Plugin Loader] Enabled plugin: ${pluginName} (${file})`);
+                logger.info(`Enabled plugin: ${pluginName} (${file})`);
             } catch (e) {
-                console.error(`[Plugin Loader] Error loading ${file}:`, e.message);
+                logger.error(`Error loading plugin ${file}:`, e.message);
             }
         }
     }
@@ -106,11 +131,19 @@ const activePlayers = new Map();
 const proxy = net.createServer((clientSocket) => {
     const clientIP = clientSocket.remoteAddress;
 
+    // Inactivity Timeout (DDoS/Zombie Protection)
+    clientSocket.setTimeout(30000);
+    clientSocket.on('timeout', () => {
+        logger.warn(`Inactivity timeout for ${clientIP}, disconnecting socket`);
+        clientSocket.destroy();
+    });
+
     const player = {
         socket: clientSocket,
         ip: clientIP,
         isOp: admins.has(clientIP),
         godMode: false,
+        lastHealTime: 0,
         playerSlot: 0,
         name: 'Player',
         posX: 0,
@@ -124,11 +157,19 @@ const proxy = net.createServer((clientSocket) => {
     player.serverSocket = serverSocket;
 
     for (const hook of joinHooks) {
-        try { hook(player, proxy); } catch (e) {}
+        try { hook(player, proxy); } catch (e) {
+            logger.error(`Plugin error onJoin for ${clientIP}:`, e.message);
+        }
     }
 
     clientSocket.on('data', (chunk) => {
+        // Buffer Overflow Protection
         player.buffer = Buffer.concat([player.buffer, chunk]);
+        if (player.buffer.length > MAX_BUFFER) {
+            logger.warn(`Buffer overflow from ${clientIP} (${player.buffer.length} bytes), disconnecting`);
+            clientSocket.destroy();
+            return;
+        }
 
         while (player.buffer.length >= 3) {
             const packetLen = player.buffer.readUInt16LE(0);
@@ -139,36 +180,46 @@ const proxy = net.createServer((clientSocket) => {
 
             const packetId = packet[2];
 
+            // 1. Safe Position Parsing (Packet 13)
             if (packetId === 13 && packet.length >= 15) {
                 try {
                     player.playerSlot = packet[3];
-                    for (let i = 3; i <= packet.length - 8; i++) {
-                        const x = packet.readFloatLE(i);
-                        const y = packet.readFloatLE(i + 4);
-                        if (!isNaN(x) && !isNaN(y) && x > 100 && x < 300000 && y > 100 && y < 300000) {
-                            player.posX = x;
-                            player.posY = y;
-                            break;
+                    const x = packet.readFloatLE(9);
+                    const y = packet.readFloatLE(13);
+
+                    if (!isNaN(x) && !isNaN(y) && x > 100 && x < 300000 && y > 100 && y < 300000) {
+                        player.posX = x;
+                        player.posY = y;
+                    }
+
+                    // Throttled Godmode Healing (max 1 heal per 150ms)
+                    if (player.godMode && player.posX > 0 && player.posY > 0) {
+                        const now = Date.now();
+                        if (now - player.lastHealTime > 150) {
+                            spawnItem(clientSocket, serverSocket, player.posX, player.posY, 58, 2);
+                            player.lastHealTime = now;
                         }
                     }
-
-                    if (player.godMode && player.posX > 0 && player.posY > 0) {
-                        spawnItem(clientSocket, serverSocket, player.posX, player.posY, 58, 2);
-                    }
-                } catch (e) {}
+                } catch (e) {
+                    logger.error(`Failed to parse packet 13 from ${clientIP}:`, e.message);
+                }
             }
 
+            // 2. Custom Packet Listeners
             if (packetListeners.has(packetId)) {
                 let cancelled = false;
                 for (const handler of packetListeners.get(packetId)) {
                     try {
                         const res = handler(packet, player, { clientSocket, serverSocket });
                         if (res === false) cancelled = true;
-                    } catch (e) {}
+                    } catch (e) {
+                        logger.error(`Plugin error onPacket (${packetId}):`, e.message);
+                    }
                 }
                 if (cancelled) continue;
             }
 
+            // 3. Tile Modifications (Packet 17)
             if (packetId === 17 && tileHooks.length > 0 && packet.length >= 11) {
                 try {
                     const action = packet[3];
@@ -184,58 +235,84 @@ const proxy = net.createServer((clientSocket) => {
                         }
                     }
                     if (!allowed) continue;
-                } catch (e) {}
+                } catch (e) {
+                    logger.error(`Plugin error onTileEdit:`, e.message);
+                }
             }
 
-            if (packetId === 82) {
-                const text = packet.toString('utf8');
+            // 4. Safe Chat & Command Parsing (Packet 82)
+            if (packetId === 82 && packet.length >= 3) {
+                let text = '';
+                try {
+                    const msgLen = packet.readUInt16LE(3);
+                    if (packet.length >= 5 + msgLen) {
+                        text = packet.toString('utf8', 5, 5 + msgLen).trim();
+                    } else {
+                        text = packet.toString('utf8').trim();
+                    }
+                } catch (e) {
+                    text = packet.toString('utf8').trim();
+                }
 
-                if (text.includes('/op ')) {
-                    const pass = text.split('/op ')[1].trim();
+                // Robust Command /op Handling
+                if (text.startsWith('/op ')) {
+                    const pass = text.slice(4).trim();
                     if (pass === config.op_password) {
                         player.isOp = true;
                         admins.add(clientIP);
                         saveAdmins();
-                        console.log(`[Proxy] OP granted & saved for IP: ${clientIP}`);
+                        logger.info(`OP granted & saved for IP: ${clientIP}`);
+                    } else {
+                        logger.warn(`Invalid OP password attempt from IP: ${clientIP}`);
                     }
                     continue;
                 }
 
+                // Chat Hooks
                 let chatCancelled = false;
                 for (const hook of chatHooks) {
                     try {
                         if (hook(player, text) === false) chatCancelled = true;
-                    } catch (e) {}
+                    } catch (e) {
+                        logger.error(`Plugin error onChat:`, e.message);
+                    }
                 }
                 if (chatCancelled) continue;
 
+                // Plugin Commands Execution
                 let handled = false;
+                const trimmed = text.trim();
                 for (const [cmdName, plugin] of commands.entries()) {
-                    if (text.toLowerCase().includes(cmdName)) {
+                    if (trimmed.toLowerCase().startsWith(cmdName)) {
                         handled = true;
                         if (plugin.opOnly && !player.isOp) {
-                            console.log(`[Proxy] Command ${cmdName} rejected: not OP`);
+                            logger.warn(`Command ${cmdName} rejected for ${clientIP}: Not OP`);
                             break;
                         }
 
-                        const args = text.trim().split(/\s+/).slice(1);
+                        const args = trimmed.slice(cmdName.length).trim().split(/\s+/).filter(Boolean);
 
                         const ctx = {
                             clientSocket,
                             serverSocket,
-                            state: player,
                             player,
                             clientIP,
                             args,
+                            state: player,
+                            isGodMode: () => player.godMode,
+                            setGodMode: (val) => { player.godMode = Boolean(val); },
                             spawnItem: (netId, stack = 1) => spawnItem(clientSocket, serverSocket, player.posX, player.posY, netId, stack),
                             teleport: (x, y) => teleportPlayer(clientSocket, serverSocket, player.playerSlot, x, y),
-                            kick: (reason) => { clientSocket.destroy(); }
+                            kick: (reason = 'Kicked by admin') => {
+                                logger.info(`Kicking player ${clientIP}: ${reason}`);
+                                clientSocket.destroy();
+                            }
                         };
 
                         try {
                             plugin.execute(ctx);
                         } catch (e) {
-                            console.error(`[Plugin Error] ${cmdName}:`, e);
+                            logger.error(`Plugin execution error for ${cmdName}:`, e.message);
                         }
                         break;
                     }
@@ -299,5 +376,5 @@ function teleportPlayer(clientSocket, serverSocket, slot, x, y) {
 }
 
 proxy.listen(config.listen_port, () => {
-    console.log(`[Proxy] Running on port ${config.listen_port} -> forwarding to 127.0.0.1:${config.server_port}`);
+    logger.info(`Running on port ${config.listen_port} -> forwarding to 127.0.0.1:${config.server_port}`);
 });
