@@ -5,7 +5,7 @@ const path = require('path');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const PLUGINS_DIR = path.join(__dirname, 'plugins');
 const MAX_BUFFER = 1024 * 1024;
-const MAX_CONNECTIONS_PER_IP = 3;
+
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_COOLDOWN_MS = 60000; // 1 minute lockout after failed attempts
 
@@ -102,20 +102,13 @@ function loadPlugins() {
 loadPlugins();
 
 const activePlayers = new Map();
-const connectionsPerIP = new Map();
+
 const loginAttempts = new Map(); // IP -> { count, lastAttempt }
 
 const proxy = net.createServer((clientSocket) => {
     const clientIP = clientSocket.remoteAddress;
 
-    // Per-IP Connection Limit
-    const currentConns = (connectionsPerIP.get(clientIP) || 0) + 1;
-    if (currentConns > MAX_CONNECTIONS_PER_IP) {
-        logger.warn(`Connection limit exceeded for ${clientIP} (${currentConns}), rejecting`);
-        clientSocket.destroy();
-        return;
-    }
-    connectionsPerIP.set(clientIP, currentConns);
+
 
     clientSocket.setTimeout(30000);
     clientSocket.on('timeout', () => {
@@ -370,13 +363,7 @@ const proxy = net.createServer((clientSocket) => {
         }
         activePlayers.delete(clientSocket);
 
-        // Decrement per-IP connection counter
-        const count = (connectionsPerIP.get(clientIP) || 1) - 1;
-        if (count <= 0) {
-            connectionsPerIP.delete(clientIP);
-        } else {
-            connectionsPerIP.set(clientIP, count);
-        }
+
 
         if (clientSocket.writable) clientSocket.destroy();
         if (serverSocket.writable) serverSocket.destroy();
