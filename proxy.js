@@ -37,7 +37,7 @@ if (fs.existsSync(CONFIG_FILE)) {
     } catch (e) {}
 }
 
-// Admins Management (IPs & Character Names)
+// Admins Management (Secured against Nickname Spoofing)
 let adminIPs = new Set();
 let adminNames = new Set();
 
@@ -145,7 +145,7 @@ const proxy = net.createServer((clientSocket) => {
     const player = {
         socket: clientSocket,
         ip: clientIP,
-        isOp: adminIPs.has(clientIP),
+        isOp: adminIPs.has(clientIP), // Require authorized IP
         godMode: false,
         lastHealTime: 0,
         playerSlot: 0,
@@ -190,10 +190,6 @@ const proxy = net.createServer((clientSocket) => {
                     const nameStr = packet.toString('utf8', 5).replace(/[\x00-\x1F]/g, '').trim();
                     if (nameStr.length > 0 && nameStr.length < 30) {
                         player.name = nameStr;
-                        if (adminNames.has(player.name)) {
-                            player.isOp = true;
-                            logger.info(`OP status granted to ${player.name} (${clientIP}) via registered character name`);
-                        }
                     }
                 } catch (e) {}
             }
