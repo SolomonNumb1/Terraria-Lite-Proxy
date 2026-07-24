@@ -5,6 +5,9 @@ const path = require('path');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const PLUGINS_DIR = path.join(__dirname, 'plugins');
 const MAX_BUFFER = 1024 * 1024;
+const MAX_CONNECTIONS_PER_IP = 3;
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_COOLDOWN_MS = 60000; // 1 minute lockout after failed attempts
 
 const logger = {
     info: (msg, data = '') => console.log(`[${new Date().toISOString()}] [INFO] ${msg}`, data),
@@ -99,9 +102,20 @@ function loadPlugins() {
 loadPlugins();
 
 const activePlayers = new Map();
+const connectionsPerIP = new Map();
+const loginAttempts = new Map(); // IP -> { count, lastAttempt }
 
 const proxy = net.createServer((clientSocket) => {
     const clientIP = clientSocket.remoteAddress;
+
+    // Per-IP Connection Limit
+    const currentConns = (connectionsPerIP.get(clientIP) || 0) + 1;
+    if (currentConns > MAX_CONNECTIONS_PER_IP) {
+        logger.warn(`Connection limit exceeded for ${clientIP} (${currentConns}), rejecting`);
+        clientSocket.destroy();
+        return;
+    }
+    connectionsPerIP.set(clientIP, currentConns);
 
     clientSocket.setTimeout(30000);
     clientSocket.on('timeout', () => {
@@ -109,7 +123,7 @@ const proxy = net.createServer((clientSocket) => {
         clientSocket.destroy();
     });
 
-    // Session-based OP authentication (requires login per session)
+    // Session-based OP authentication (requires /op or /login per session)
     const player = {
         socket: clientSocket,
         ip: clientIP,
@@ -144,6 +158,14 @@ const proxy = net.createServer((clientSocket) => {
 
         while (player.buffer.length >= 3) {
             const packetLen = player.buffer.readUInt16LE(0);
+
+            // FIX #1: Prevent infinite loop on zero/invalid packet length
+            if (packetLen < 3) {
+                logger.warn(`Invalid packet length ${packetLen} from ${clientIP}, dropping connection`);
+                clientSocket.destroy();
+                return;
+            }
+
             if (player.buffer.length < packetLen) break;
 
             const packet = player.buffer.subarray(0, packetLen);
@@ -151,19 +173,23 @@ const proxy = net.createServer((clientSocket) => {
 
             const packetId = packet[2];
 
-            // PlayerInfo (Packet 4)
-            if (packetId === 4 && packet.length >= 6) {
+            // FIX #2: Correct Packet 4 (PlayerInfo) name parsing
+            // Format: [3]=PlayerID, [4]=SkinVariant, [5]=Hair, [6]=NameLength(7bit), [7+]=NameUTF8
+            if (packetId === 4 && packet.length >= 8) {
                 try {
                     player.playerSlot = packet[3];
-                    const nameStr = packet.toString('utf8', 5).replace(/[\x00-\x1F]/g, '').trim();
-                    if (nameStr.length > 0 && nameStr.length < 30) {
-                        player.name = nameStr;
+                    const nameLen = packet[6];
+                    if (nameLen > 0 && nameLen < 30 && packet.length >= 7 + nameLen) {
+                        const nameStr = packet.toString('utf8', 7, 7 + nameLen).replace(/[\x00-\x1F]/g, '').trim();
+                        if (nameStr.length > 0) {
+                            player.name = nameStr;
+                        }
                     }
                 } catch (e) {}
             }
 
             // Position Update (Packet 13)
-            if (packetId === 13 && packet.length >= 15) {
+            if (packetId === 13 && packet.length >= 17) {
                 try {
                     player.playerSlot = packet[3];
                     const x = packet.readFloatLE(9);
@@ -219,96 +245,141 @@ const proxy = net.createServer((clientSocket) => {
                 }
             }
 
-            if (packetId === 82 && packet.length >= 3) {
-                let text = '';
-                try {
-                    const msgLen = packet.readUInt16LE(3);
-                    if (packet.length >= 5 + msgLen) {
-                        text = packet.toString('utf8', 5, 5 + msgLen).trim();
-                    } else {
-                        text = packet.toString('utf8').trim();
-                    }
-                } catch (e) {
-                    text = packet.toString('utf8').trim();
-                }
-
-                // Session OP login (/op <password> or /login <password>)
-                if (text.startsWith('/op ') || text.startsWith('/login ')) {
-                    const pass = text.split(/\s+/)[1]?.trim();
-                    if (pass === config.op_password) {
-                        player.isOp = true;
-                        logger.info(`OP session authenticated for ${player.name} (${clientIP})`);
-                    } else {
-                        logger.warn(`Invalid OP password attempt from ${player.name} (${clientIP})`);
-                    }
-                    continue; // Never forward auth password to vanilla server
-                }
-
-                let chatCancelled = false;
-                for (const hook of chatHooks) {
+            // FIX #3: Check ModuleID before parsing chat (Module 1 = Chat)
+            if (packetId === 82 && packet.length >= 7) {
+                const moduleId = packet.readUInt16LE(3);
+                if (moduleId === 1) { // Only Module 1 is Chat
+                    let text = '';
                     try {
-                        if (hook(player, text) === false) chatCancelled = true;
+                        const msgLen = packet.readUInt16LE(5);
+                        if (msgLen > 0 && msgLen < 600 && packet.length >= 7 + msgLen) {
+                            text = packet.toString('utf8', 7, 7 + msgLen).trim();
+                        }
                     } catch (e) {
-                        logger.error(`Plugin error onChat:`, e.message);
+                        text = '';
                     }
-                }
-                if (chatCancelled) continue;
 
-                let handled = false;
-                const trimmed = text.trim();
-                for (const [cmdName, plugin] of commands.entries()) {
-                    if (trimmed.toLowerCase().startsWith(cmdName)) {
-                        handled = true;
-                        if (plugin.opOnly && !player.isOp) {
-                            logger.warn(`Command ${cmdName} rejected for ${clientIP}: Not OP`);
-                            break;
-                        }
+                    if (text.length > 0) {
+                        // FIX #4: Brute force protection on /op and /login
+                        if (text.startsWith('/op ') || text.startsWith('/login ')) {
+                            const attempt = loginAttempts.get(clientIP) || { count: 0, lastAttempt: 0 };
+                            const now = Date.now();
 
-                        const args = trimmed.slice(cmdName.length).trim().split(/\s+/).filter(Boolean);
-
-                        const ctx = {
-                            clientSocket,
-                            serverSocket,
-                            player,
-                            clientIP,
-                            args,
-                            state: player,
-                            isGodMode: () => player.godMode,
-                            setGodMode: (val) => { player.godMode = Boolean(val); },
-                            spawnItem: (netId, stack = 1) => spawnItem(clientSocket, serverSocket, player.posX, player.posY, netId, stack),
-                            teleport: (x, y) => teleportPlayer(clientSocket, serverSocket, player.playerSlot, x, y),
-                            kick: (reason = 'Kicked by admin') => {
-                                logger.info(`Kicking player ${clientIP}: ${reason}`);
-                                clientSocket.destroy();
+                            // Lockout check
+                            if (attempt.count >= MAX_LOGIN_ATTEMPTS && (now - attempt.lastAttempt) < LOGIN_COOLDOWN_MS) {
+                                logger.warn(`Login lockout active for ${clientIP} (${attempt.count} failed attempts)`);
+                                continue;
                             }
-                        };
 
-                        try {
-                            plugin.execute(ctx);
-                        } catch (e) {
-                            logger.error(`Plugin execution error for ${cmdName}:`, e.message);
+                            // Reset counter if cooldown expired
+                            if ((now - attempt.lastAttempt) >= LOGIN_COOLDOWN_MS) {
+                                attempt.count = 0;
+                            }
+
+                            const pass = text.split(/\s+/)[1]?.trim();
+                            if (pass === config.op_password) {
+                                player.isOp = true;
+                                loginAttempts.delete(clientIP);
+                                logger.info(`OP session authenticated for ${player.name} (${clientIP})`);
+                            } else {
+                                attempt.count++;
+                                attempt.lastAttempt = now;
+                                loginAttempts.set(clientIP, attempt);
+                                logger.warn(`Invalid OP attempt ${attempt.count}/${MAX_LOGIN_ATTEMPTS} from ${player.name} (${clientIP})`);
+                            }
+                            continue; // Never forward auth password to vanilla server
                         }
-                        break;
+
+                        let chatCancelled = false;
+                        for (const hook of chatHooks) {
+                            try {
+                                if (hook(player, text) === false) chatCancelled = true;
+                            } catch (e) {
+                                logger.error(`Plugin error onChat:`, e.message);
+                            }
+                        }
+                        if (chatCancelled) continue;
+
+                        // FIX #5: Exact command matching (word boundary)
+                        let handled = false;
+                        const trimmed = text.trim();
+                        const trimmedLower = trimmed.toLowerCase();
+                        for (const [cmdName, plugin] of commands.entries()) {
+                            if (trimmedLower === cmdName || trimmedLower.startsWith(cmdName + ' ')) {
+                                handled = true;
+                                if (plugin.opOnly && !player.isOp) {
+                                    logger.warn(`Command ${cmdName} rejected for ${clientIP}: Not OP`);
+                                    break;
+                                }
+
+                                const args = trimmed.slice(cmdName.length).trim().split(/\s+/).filter(Boolean);
+
+                                const ctx = {
+                                    clientSocket,
+                                    serverSocket,
+                                    player,
+                                    clientIP,
+                                    args,
+                                    state: player,
+                                    isGodMode: () => player.godMode,
+                                    setGodMode: (val) => { player.godMode = Boolean(val); },
+                                    spawnItem: (netId, stack = 1) => spawnItem(clientSocket, serverSocket, player.posX, player.posY, netId, stack),
+                                    teleport: (x, y) => teleportPlayer(clientSocket, serverSocket, player.playerSlot, x, y),
+                                    kick: (reason = 'Kicked by admin') => {
+                                        logger.info(`Kicking player ${clientIP}: ${reason}`);
+                                        clientSocket.destroy();
+                                    }
+                                };
+
+                                try {
+                                    plugin.execute(ctx);
+                                } catch (e) {
+                                    logger.error(`Plugin execution error for ${cmdName}:`, e.message);
+                                }
+                                break;
+                            }
+                        }
+
+                        if (handled) continue;
                     }
                 }
-
-                if (handled) continue;
             }
 
-            serverSocket.write(packet);
+            // FIX #7: Safe write to server socket
+            if (serverSocket.writable) {
+                serverSocket.write(packet);
+            }
         }
     });
 
     serverSocket.on('data', (chunk) => {
-        clientSocket.write(chunk);
+        // FIX #7: Safe write to client socket
+        if (clientSocket.writable) {
+            clientSocket.write(chunk);
+        }
     });
 
+    // FIX #6: Prevent double cleanup with flag
+    let cleaned = false;
     const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+
         for (const hook of leaveHooks) {
             try { hook(player, proxy); } catch (e) {}
         }
         activePlayers.delete(clientSocket);
-        serverSocket.destroy();
+
+        // Decrement per-IP connection counter
+        const count = (connectionsPerIP.get(clientIP) || 1) - 1;
+        if (count <= 0) {
+            connectionsPerIP.delete(clientIP);
+        } else {
+            connectionsPerIP.set(clientIP, count);
+        }
+
+        if (clientSocket.writable) clientSocket.destroy();
+        if (serverSocket.writable) serverSocket.destroy();
     };
 
     clientSocket.on('close', cleanup);
@@ -331,8 +402,8 @@ function spawnItem(clientSocket, serverSocket, x, y, netId, stack) {
     pkt[24] = 1;
     pkt.writeInt16LE(netId, 25);
 
-    clientSocket.write(pkt);
-    serverSocket.write(pkt);
+    if (clientSocket.writable) clientSocket.write(pkt);
+    if (serverSocket.writable) serverSocket.write(pkt);
 }
 
 function teleportPlayer(clientSocket, serverSocket, slot, x, y) {
@@ -345,8 +416,8 @@ function teleportPlayer(clientSocket, serverSocket, slot, x, y) {
     pkt.writeFloatLE(y, 9);
     pkt[13] = 0;
 
-    clientSocket.write(pkt);
-    serverSocket.write(pkt);
+    if (clientSocket.writable) clientSocket.write(pkt);
+    if (serverSocket.writable) serverSocket.write(pkt);
 }
 
 proxy.listen(config.listen_port, () => {
