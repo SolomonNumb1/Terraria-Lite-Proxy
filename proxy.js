@@ -5,16 +5,14 @@ const path = require('path');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const ADMINS_FILE = path.join(__dirname, 'admins.json');
 const PLUGINS_DIR = path.join(__dirname, 'plugins');
-const MAX_BUFFER = 1024 * 1024; // 1MB Max Buffer Limit
+const MAX_BUFFER = 1024 * 1024;
 
-// Structured Logger
 const logger = {
     info: (msg, data = '') => console.log(`[${new Date().toISOString()}] [INFO] ${msg}`, data),
     warn: (msg, data = '') => console.warn(`[${new Date().toISOString()}] [WARN] ${msg}`, data),
     error: (msg, data = '') => console.error(`[${new Date().toISOString()}] [ERROR] ${msg}`, data)
 };
 
-// Config Loading
 let config = {
     op_password: 'admin',
     listen_port: 7777,
@@ -23,7 +21,7 @@ let config = {
         give: true,
         heal: false,
         god: false,
-        zenith: false
+        debug: false
     }
 };
 
@@ -39,11 +37,15 @@ if (fs.existsSync(CONFIG_FILE)) {
     } catch (e) {}
 }
 
-// Admins Management (Debounced Saving)
-let admins = new Set();
+// Admins Management (IPs & Character Names)
+let adminIPs = new Set();
+let adminNames = new Set();
+
 if (fs.existsSync(ADMINS_FILE)) {
     try {
-        admins = new Set(JSON.parse(fs.readFileSync(ADMINS_FILE, 'utf8')));
+        const data = JSON.parse(fs.readFileSync(ADMINS_FILE, 'utf8'));
+        if (Array.isArray(data.ips)) adminIPs = new Set(data.ips);
+        if (Array.isArray(data.names)) adminNames = new Set(data.names);
     } catch (e) {
         logger.error('Failed to parse admins.json:', e.message);
     }
@@ -55,7 +57,11 @@ function saveAdmins() {
     savePending = true;
     setTimeout(() => {
         try {
-            fs.writeFileSync(ADMINS_FILE, JSON.stringify(Array.from(admins), null, 2));
+            const data = {
+                ips: Array.from(adminIPs),
+                names: Array.from(adminNames)
+            };
+            fs.writeFileSync(ADMINS_FILE, JSON.stringify(data, null, 2));
         } catch (e) {
             logger.error('Failed to save admins.json:', e.message);
         }
@@ -63,7 +69,6 @@ function saveAdmins() {
     }, 100);
 }
 
-// Plugin Registry
 const commands = new Map();
 const packetListeners = new Map();
 const joinHooks = [];
@@ -131,7 +136,6 @@ const activePlayers = new Map();
 const proxy = net.createServer((clientSocket) => {
     const clientIP = clientSocket.remoteAddress;
 
-    // Inactivity Timeout (DDoS/Zombie Protection)
     clientSocket.setTimeout(30000);
     clientSocket.on('timeout', () => {
         logger.warn(`Inactivity timeout for ${clientIP}, disconnecting socket`);
@@ -141,7 +145,7 @@ const proxy = net.createServer((clientSocket) => {
     const player = {
         socket: clientSocket,
         ip: clientIP,
-        isOp: admins.has(clientIP),
+        isOp: adminIPs.has(clientIP),
         godMode: false,
         lastHealTime: 0,
         playerSlot: 0,
@@ -163,7 +167,6 @@ const proxy = net.createServer((clientSocket) => {
     }
 
     clientSocket.on('data', (chunk) => {
-        // Buffer Overflow Protection
         player.buffer = Buffer.concat([player.buffer, chunk]);
         if (player.buffer.length > MAX_BUFFER) {
             logger.warn(`Buffer overflow from ${clientIP} (${player.buffer.length} bytes), disconnecting`);
@@ -180,7 +183,22 @@ const proxy = net.createServer((clientSocket) => {
 
             const packetId = packet[2];
 
-            // 1. Safe Position Parsing (Packet 13)
+            // PlayerInfo (Packet 4 - Character Name Parsing)
+            if (packetId === 4 && packet.length >= 6) {
+                try {
+                    player.playerSlot = packet[3];
+                    const nameStr = packet.toString('utf8', 5).replace(/[\x00-\x1F]/g, '').trim();
+                    if (nameStr.length > 0 && nameStr.length < 30) {
+                        player.name = nameStr;
+                        if (adminNames.has(player.name)) {
+                            player.isOp = true;
+                            logger.info(`OP status granted to ${player.name} (${clientIP}) via registered character name`);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            // Position Update (Packet 13)
             if (packetId === 13 && packet.length >= 15) {
                 try {
                     player.playerSlot = packet[3];
@@ -192,7 +210,6 @@ const proxy = net.createServer((clientSocket) => {
                         player.posY = y;
                     }
 
-                    // Throttled Godmode Healing (max 1 heal per 150ms)
                     if (player.godMode && player.posX > 0 && player.posY > 0) {
                         const now = Date.now();
                         if (now - player.lastHealTime > 150) {
@@ -205,7 +222,6 @@ const proxy = net.createServer((clientSocket) => {
                 }
             }
 
-            // 2. Custom Packet Listeners
             if (packetListeners.has(packetId)) {
                 let cancelled = false;
                 for (const handler of packetListeners.get(packetId)) {
@@ -219,7 +235,6 @@ const proxy = net.createServer((clientSocket) => {
                 if (cancelled) continue;
             }
 
-            // 3. Tile Modifications (Packet 17)
             if (packetId === 17 && tileHooks.length > 0 && packet.length >= 11) {
                 try {
                     const action = packet[3];
@@ -240,7 +255,6 @@ const proxy = net.createServer((clientSocket) => {
                 }
             }
 
-            // 4. Safe Chat & Command Parsing (Packet 82)
             if (packetId === 82 && packet.length >= 3) {
                 let text = '';
                 try {
@@ -254,21 +268,22 @@ const proxy = net.createServer((clientSocket) => {
                     text = packet.toString('utf8').trim();
                 }
 
-                // Robust Command /op Handling
                 if (text.startsWith('/op ')) {
                     const pass = text.slice(4).trim();
                     if (pass === config.op_password) {
                         player.isOp = true;
-                        admins.add(clientIP);
+                        adminIPs.add(clientIP);
+                        if (player.name && player.name !== 'Player') {
+                            adminNames.add(player.name);
+                        }
                         saveAdmins();
-                        logger.info(`OP granted & saved for IP: ${clientIP}`);
+                        logger.info(`OP granted & saved for IP: ${clientIP}, Name: ${player.name}`);
                     } else {
                         logger.warn(`Invalid OP password attempt from IP: ${clientIP}`);
                     }
                     continue;
                 }
 
-                // Chat Hooks
                 let chatCancelled = false;
                 for (const hook of chatHooks) {
                     try {
@@ -279,7 +294,6 @@ const proxy = net.createServer((clientSocket) => {
                 }
                 if (chatCancelled) continue;
 
-                // Plugin Commands Execution
                 let handled = false;
                 const trimmed = text.trim();
                 for (const [cmdName, plugin] of commands.entries()) {
